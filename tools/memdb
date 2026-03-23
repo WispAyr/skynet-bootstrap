@@ -1,0 +1,627 @@
+#!/bin/bash
+# memdb — Skynet Memory Database CLI
+# SQLite-backed structured memory system
+
+set -euo pipefail
+
+DB="${MEMDB_WORKSPACE:-$(cd "$(dirname "$0")/.." && pwd)}/data/skynet-memory.db"
+JSON=0
+
+# Parse global flags
+ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --json) JSON=1 ;;
+    *) ARGS+=("$arg") ;;
+  esac
+done
+set -- "${ARGS[@]:-}"
+
+uuid() { uuidgen | tr '[:upper:]' '[:lower:]'; }
+now() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
+
+init_db() {
+  mkdir -p "$(dirname "$DB")"
+  sqlite3 "$DB" <<'SQL'
+CREATE TABLE IF NOT EXISTS _meta (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+INSERT OR IGNORE INTO _meta VALUES ('schema_version', '1');
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  status TEXT DEFAULT 'active',
+  priority TEXT DEFAULT 'medium',
+  site_id TEXT,
+  created_at DATETIME,
+  updated_at DATETIME,
+  completed_at DATETIME,
+  blocked_by TEXT,
+  session_key TEXT,
+  notes TEXT,
+  tags TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sites (
+  id TEXT PRIMARY KEY,
+  name TEXT,
+  subnet TEXT,
+  cloudkey_ip TEXT,
+  zt_ip TEXT,
+  wg_ip TEXT,
+  status TEXT DEFAULT 'active',
+  notes TEXT,
+  updated_at DATETIME
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+  id TEXT PRIMARY KEY,
+  site_id TEXT,
+  name TEXT,
+  type TEXT,
+  model TEXT,
+  lan_ip TEXT,
+  zt_ip TEXT,
+  mac TEXT,
+  ssh_user TEXT,
+  ssh_pass TEXT,
+  status TEXT DEFAULT 'unknown',
+  notes TEXT,
+  updated_at DATETIME,
+  FOREIGN KEY (site_id) REFERENCES sites(id)
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+  id TEXT PRIMARY KEY,
+  topic TEXT NOT NULL,
+  decision TEXT NOT NULL,
+  reasoning TEXT,
+  made_at DATETIME,
+  made_by TEXT,
+  reversible BOOLEAN,
+  tags TEXT
+);
+
+CREATE TABLE IF NOT EXISTS context (
+  key TEXT PRIMARY KEY,
+  value TEXT,
+  category TEXT,
+  updated_at DATETIME
+);
+
+CREATE TABLE IF NOT EXISTS events (
+  id TEXT PRIMARY KEY,
+  type TEXT,
+  source TEXT,
+  title TEXT,
+  details TEXT,
+  severity TEXT DEFAULT 'info',
+  timestamp DATETIME,
+  acknowledged BOOLEAN DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS obligations (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  category TEXT DEFAULT 'ops',
+  check_command TEXT,
+  expected TEXT,
+  severity TEXT DEFAULT 'high',
+  last_checked DATETIME,
+  last_status TEXT DEFAULT 'unknown',
+  last_detail TEXT,
+  fail_count INTEGER DEFAULT 0,
+  enabled BOOLEAN DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS obligation_log (
+  id TEXT PRIMARY KEY,
+  obligation_id TEXT,
+  status TEXT,
+  detail TEXT,
+  checked_at DATETIME,
+  FOREIGN KEY (obligation_id) REFERENCES obligations(id)
+);
+SQL
+}
+
+# Ensure DB exists
+[ -f "$DB" ] || init_db
+
+run_query() {
+  if [ "$JSON" -eq 1 ]; then
+    sqlite3 -json "$DB" "$1"
+  else
+    sqlite3 -header -column "$DB" "$1"
+  fi
+}
+
+# ── TASK ──────────────────────────────────────────────
+
+task_cmd() {
+  local subcmd="${1:-help}"; shift || true
+  case "$subcmd" in
+    add)
+      local title="${1:-}"; shift || true
+      local status="active" priority="medium" site="" blocked="" session="" notes="" tags=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --status=*) status="${1#*=}" ;;
+          --priority=*) priority="${1#*=}" ;;
+          --site=*) site="${1#*=}" ;;
+          --blocked-by=*) blocked="${1#*=}" ;;
+          --session=*) session="${1#*=}" ;;
+          --notes=*) notes="${1#*=}" ;;
+          --tags=*) tags="${1#*=}" ;;
+        esac; shift
+      done
+      [ -z "$title" ] && { echo "Usage: memdb task add \"title\" [--status=...] [--priority=...] [--site=...] [--blocked-by=...] [--notes=...] [--tags=...]"; exit 1; }
+      local id; id=$(uuid)
+      local ts; ts=$(now)
+      sqlite3 "$DB" "INSERT INTO tasks VALUES ('$id','$(echo "$title"|sed "s/'/''/g")','$status','$priority','$site','$ts','$ts',NULL,'$(echo "$blocked"|sed "s/'/''/g")','$session','$(echo "$notes"|sed "s/'/''/g")','$tags');"
+      echo "$id"
+      ;;
+    list)
+      local where=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --status=*) where="status='${1#*=}'" ;;
+          --site=*) where="site_id='${1#*=}'" ;;
+          --priority=*) where="priority='${1#*=}'" ;;
+        esac; shift
+      done
+      run_query "SELECT id, title, status, priority, site_id, blocked_by, substr(updated_at,1,10) as updated FROM tasks ${where:+WHERE $where} ORDER BY CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 END, updated_at DESC;"
+      ;;
+    update)
+      local id="${1:-}"; shift || true
+      [ -z "$id" ] && { echo "Usage: memdb task update <id> [--status=...] [--notes=...] ..."; exit 1; }
+      local sets="updated_at='$(now)'"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --status=*) sets="$sets, status='${1#*=}'"
+            [ "${1#*=}" = "completed" ] && sets="$sets, completed_at='$(now)'" ;;
+          --priority=*) sets="$sets, priority='${1#*=}'" ;;
+          --site=*) sets="$sets, site_id='${1#*=}'" ;;
+          --blocked-by=*) sets="$sets, blocked_by='$(echo "${1#*=}"|sed "s/'/''/g")'" ;;
+          --session=*) sets="$sets, session_key='${1#*=}'" ;;
+          --notes=*) sets="$sets, notes='$(echo "${1#*=}"|sed "s/'/''/g")'" ;;
+          --tags=*) sets="$sets, tags='${1#*=}'" ;;
+        esac; shift
+      done
+      sqlite3 "$DB" "UPDATE tasks SET $sets WHERE id LIKE '${id}%';"
+      echo "updated"
+      ;;
+    search)
+      local term="${1:-}"
+      run_query "SELECT id, title, status, priority, site_id FROM tasks WHERE title LIKE '%$term%' OR notes LIKE '%$term%' OR tags LIKE '%$term%' ORDER BY updated_at DESC;"
+      ;;
+    show)
+      local id="${1:-}"
+      run_query "SELECT * FROM tasks WHERE id LIKE '${id}%';"
+      ;;
+    delete)
+      local id="${1:-}"
+      sqlite3 "$DB" "DELETE FROM tasks WHERE id LIKE '${id}%';"
+      echo "deleted"
+      ;;
+    *) echo "Usage: memdb task {add|list|update|search|show|delete}" ;;
+  esac
+}
+
+# ── SITE ──────────────────────────────────────────────
+
+site_cmd() {
+  local subcmd="${1:-help}"; shift || true
+  case "$subcmd" in
+    add)
+      local id="${1:-}"; shift || true
+      local name="${1:-}"; shift || true
+      local subnet="" ck_ip="" zt_ip="" wg_ip="" status="active" notes=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --subnet=*) subnet="${1#*=}" ;;
+          --cloudkey-ip=*) ck_ip="${1#*=}" ;;
+          --zt-ip=*) zt_ip="${1#*=}" ;;
+          --wg-ip=*) wg_ip="${1#*=}" ;;
+          --status=*) status="${1#*=}" ;;
+          --notes=*) notes="${1#*=}" ;;
+        esac; shift
+      done
+      sqlite3 "$DB" "INSERT OR REPLACE INTO sites VALUES ('$id','$(echo "$name"|sed "s/'/''/g")','$subnet','$ck_ip','$zt_ip','$wg_ip','$status','$(echo "$notes"|sed "s/'/''/g")','$(now)');"
+      echo "$id"
+      ;;
+    list)
+      run_query "SELECT id, name, subnet, status, substr(updated_at,1,10) as updated FROM sites ORDER BY id;"
+      ;;
+    show)
+      local id="${1:-}"
+      run_query "SELECT * FROM sites WHERE id='$id';"
+      echo "--- Devices ---"
+      run_query "SELECT id, name, type, lan_ip, zt_ip, status FROM devices WHERE site_id='$id';"
+      ;;
+    update)
+      local id="${1:-}"; shift || true
+      local sets="updated_at='$(now)'"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --name=*) sets="$sets, name='$(echo "${1#*=}"|sed "s/'/''/g")'" ;;
+          --subnet=*) sets="$sets, subnet='${1#*=}'" ;;
+          --cloudkey-ip=*) sets="$sets, cloudkey_ip='${1#*=}'" ;;
+          --zt-ip=*) sets="$sets, zt_ip='${1#*=}'" ;;
+          --wg-ip=*) sets="$sets, wg_ip='${1#*=}'" ;;
+          --status=*) sets="$sets, status='${1#*=}'" ;;
+          --notes=*) sets="$sets, notes='$(echo "${1#*=}"|sed "s/'/''/g")'" ;;
+        esac; shift
+      done
+      sqlite3 "$DB" "UPDATE sites SET $sets WHERE id='$id';"
+      echo "updated"
+      ;;
+    *) echo "Usage: memdb site {add|list|show|update}" ;;
+  esac
+}
+
+# ── DEVICE ────────────────────────────────────────────
+
+device_cmd() {
+  local subcmd="${1:-help}"; shift || true
+  case "$subcmd" in
+    add)
+      local name="${1:-}"; shift || true
+      local site="" type="" model="" lan_ip="" zt_ip="" mac="" ssh_user="" ssh_pass="" status="unknown" notes=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --site=*) site="${1#*=}" ;;
+          --type=*) type="${1#*=}" ;;
+          --model=*) model="${1#*=}" ;;
+          --lan-ip=*) lan_ip="${1#*=}" ;;
+          --zt-ip=*) zt_ip="${1#*=}" ;;
+          --mac=*) mac="${1#*=}" ;;
+          --ssh-user=*) ssh_user="${1#*=}" ;;
+          --ssh-pass=*) ssh_pass="${1#*=}" ;;
+          --status=*) status="${1#*=}" ;;
+          --notes=*) notes="${1#*=}" ;;
+        esac; shift
+      done
+      local id; id=$(uuid)
+      sqlite3 "$DB" "INSERT INTO devices VALUES ('$id','$site','$(echo "$name"|sed "s/'/''/g")','$type','$model','$lan_ip','$zt_ip','$mac','$ssh_user','$ssh_pass','$status','$(echo "$notes"|sed "s/'/''/g")','$(now)');"
+      echo "$id"
+      ;;
+    list)
+      local where=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --site=*) where="site_id='${1#*=}'" ;;
+          --status=*) where="status='${1#*=}'" ;;
+          --type=*) where="type='${1#*=}'" ;;
+        esac; shift
+      done
+      run_query "SELECT id, name, type, site_id, lan_ip, zt_ip, status FROM devices ${where:+WHERE $where} ORDER BY site_id, name;"
+      ;;
+    show)
+      local id="${1:-}"
+      run_query "SELECT * FROM devices WHERE id LIKE '${id}%';"
+      ;;
+    update)
+      local id="${1:-}"; shift || true
+      local sets="updated_at='$(now)'"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --name=*) sets="$sets, name='$(echo "${1#*=}"|sed "s/'/''/g")'" ;;
+          --site=*) sets="$sets, site_id='${1#*=}'" ;;
+          --type=*) sets="$sets, type='${1#*=}'" ;;
+          --model=*) sets="$sets, model='${1#*=}'" ;;
+          --lan-ip=*) sets="$sets, lan_ip='${1#*=}'" ;;
+          --zt-ip=*) sets="$sets, zt_ip='${1#*=}'" ;;
+          --mac=*) sets="$sets, mac='${1#*=}'" ;;
+          --ssh-user=*) sets="$sets, ssh_user='${1#*=}'" ;;
+          --ssh-pass=*) sets="$sets, ssh_pass='${1#*=}'" ;;
+          --status=*) sets="$sets, status='${1#*=}'" ;;
+          --notes=*) sets="$sets, notes='$(echo "${1#*=}"|sed "s/'/''/g")'" ;;
+        esac; shift
+      done
+      sqlite3 "$DB" "UPDATE devices SET $sets WHERE id LIKE '${id}%';"
+      echo "updated"
+      ;;
+    search)
+      local term="${1:-}"
+      run_query "SELECT id, name, type, site_id, lan_ip, status FROM devices WHERE name LIKE '%$term%' OR notes LIKE '%$term%' OR lan_ip LIKE '%$term%' OR zt_ip LIKE '%$term%';"
+      ;;
+    delete)
+      local id="${1:-}"
+      sqlite3 "$DB" "DELETE FROM devices WHERE id LIKE '${id}%';"
+      echo "deleted"
+      ;;
+    *) echo "Usage: memdb device {add|list|show|update|search|delete}" ;;
+  esac
+}
+
+# ── DECISION ──────────────────────────────────────────
+
+decision_cmd() {
+  local subcmd="${1:-help}"; shift || true
+  case "$subcmd" in
+    add)
+      local decision="${1:-}"; shift || true
+      local reasoning="" by="both" reversible=1 tags="" topic=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --reasoning=*) reasoning="${1#*=}" ;;
+          --by=*) by="${1#*=}" ;;
+          --reversible=*) reversible="${1#*=}" ;;
+          --tags=*) tags="${1#*=}" ;;
+          --topic=*) topic="${1#*=}" ;;
+        esac; shift
+      done
+      local id; id=$(uuid)
+      sqlite3 "$DB" "INSERT INTO decisions VALUES ('$id','$(echo "$topic"|sed "s/'/''/g")','$(echo "$decision"|sed "s/'/''/g")','$(echo "$reasoning"|sed "s/'/''/g")','$(now)','$by',$reversible,'$tags');"
+      echo "$id"
+      ;;
+    list)
+      local where=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --topic=*) where="topic LIKE '%${1#*=}%' OR decision LIKE '%${1#*=}%' OR tags LIKE '%${1#*=}%'" ;;
+          --by=*) where="made_by='${1#*=}'" ;;
+        esac; shift
+      done
+      run_query "SELECT id, topic, decision, made_by, substr(made_at,1,10) as date FROM decisions ${where:+WHERE $where} ORDER BY made_at DESC;"
+      ;;
+    show)
+      local id="${1:-}"
+      run_query "SELECT * FROM decisions WHERE id LIKE '${id}%';"
+      ;;
+    *) echo "Usage: memdb decision {add|list|show}" ;;
+  esac
+}
+
+# ── CONTEXT ───────────────────────────────────────────
+
+ctx_cmd() {
+  local subcmd="${1:-help}"; shift || true
+  case "$subcmd" in
+    set)
+      local key="${1:-}"; shift || true
+      local value="${1:-}"; shift || true
+      local category="fact"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --category=*) category="${1#*=}" ;;
+        esac; shift
+      done
+      sqlite3 "$DB" "INSERT OR REPLACE INTO context VALUES ('$key','$(echo "$value"|sed "s/'/''/g")','$category','$(now)');"
+      echo "ok"
+      ;;
+    get)
+      local key="${1:-}"
+      run_query "SELECT value FROM context WHERE key='$key';"
+      ;;
+    list)
+      local where=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --category=*) where="category='${1#*=}'" ;;
+        esac; shift
+      done
+      run_query "SELECT key, value, category FROM context ${where:+WHERE $where} ORDER BY category, key;"
+      ;;
+    delete)
+      local key="${1:-}"
+      sqlite3 "$DB" "DELETE FROM context WHERE key='$key';"
+      echo "deleted"
+      ;;
+    *) echo "Usage: memdb ctx {set|get|list|delete}" ;;
+  esac
+}
+
+# ── EVENT ─────────────────────────────────────────────
+
+event_cmd() {
+  local subcmd="${1:-help}"; shift || true
+  case "$subcmd" in
+    add)
+      local title="${1:-}"; shift || true
+      local type="change" source="manual" details="" severity="info"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --type=*) type="${1#*=}" ;;
+          --source=*) source="${1#*=}" ;;
+          --details=*) details="${1#*=}" ;;
+          --severity=*) severity="${1#*=}" ;;
+        esac; shift
+      done
+      local id; id=$(uuid)
+      sqlite3 "$DB" "INSERT INTO events VALUES ('$id','$type','$source','$(echo "$title"|sed "s/'/''/g")','$(echo "$details"|sed "s/'/''/g")','$severity','$(now)',0);"
+      echo "$id"
+      ;;
+    list)
+      local where="" limit=20
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --unacknowledged) where="acknowledged=0" ;;
+          --type=*) where="type='${1#*=}'" ;;
+          --severity=*) where="severity='${1#*=}'" ;;
+          --limit=*) limit="${1#*=}" ;;
+        esac; shift
+      done
+      run_query "SELECT id, type, source, title, severity, substr(timestamp,1,16) as time, acknowledged as ack FROM events ${where:+WHERE $where} ORDER BY timestamp DESC LIMIT $limit;"
+      ;;
+    ack)
+      local id="${1:-}"
+      sqlite3 "$DB" "UPDATE events SET acknowledged=1 WHERE id LIKE '${id}%';"
+      echo "acknowledged"
+      ;;
+    *) echo "Usage: memdb event {add|list|ack}" ;;
+  esac
+}
+
+# ── OBLIGATION ────────────────────────────────────────
+
+obligation_cmd() {
+  local subcmd="${1:-help}"; shift || true
+  case "$subcmd" in
+    add)
+      local name="${1:-}"; shift || true
+      local category="ops" check_cmd="" expected="" severity="high"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --category=*) category="${1#*=}" ;;
+          --check=*) check_cmd="${1#*=}" ;;
+          --expected=*) expected="${1#*=}" ;;
+          --severity=*) severity="${1#*=}" ;;
+        esac; shift
+      done
+      [ -z "$name" ] && { echo "Usage: memdb obligation add \"name\" [--category=...] [--check=...] [--expected=...] [--severity=...]"; exit 1; }
+      local id; id=$(uuid)
+      sqlite3 "$DB" "INSERT INTO obligations VALUES ('$id','$(echo "$name"|sed "s/'/''/g")','$category','$(echo "$check_cmd"|sed "s/'/''/g")','$(echo "$expected"|sed "s/'/''/g")','$severity',NULL,'unknown',NULL,0,1);"
+      echo "$id"
+      ;;
+    list)
+      local where="enabled=1"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --all) where="1=1" ;;
+          --category=*) where="$where AND category='${1#*=}'" ;;
+          --status=*) where="$where AND last_status='${1#*=}'" ;;
+        esac; shift
+      done
+      run_query "SELECT id, name, category, severity, last_status, fail_count, substr(last_checked,1,16) as checked FROM obligations WHERE $where ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 END, name;"
+      ;;
+    check)
+      local id="${1:-}"; shift || true
+      local status="${1:-}"; shift || true
+      local detail="${1:-}"
+      [ -z "$id" ] || [ -z "$status" ] && { echo "Usage: memdb obligation check <id> <pass|fail|warn|unknown> [detail]"; exit 1; }
+      local ts; ts=$(now)
+      local log_id; log_id=$(uuid)
+      # Update obligation
+      if [ "$status" = "pass" ]; then
+        sqlite3 "$DB" "UPDATE obligations SET last_checked='$ts', last_status='$status', last_detail='$(echo "$detail"|sed "s/'/''/g")', fail_count=0 WHERE id LIKE '${id}%';"
+      else
+        sqlite3 "$DB" "UPDATE obligations SET last_checked='$ts', last_status='$status', last_detail='$(echo "$detail"|sed "s/'/''/g")', fail_count=fail_count+1 WHERE id LIKE '${id}%';"
+      fi
+      # Log it
+      sqlite3 "$DB" "INSERT INTO obligation_log VALUES ('$log_id','$(sqlite3 "$DB" "SELECT id FROM obligations WHERE id LIKE '${id}%' LIMIT 1;")','$status','$(echo "$detail"|sed "s/'/''/g")','$ts');"
+      echo "checked"
+      ;;
+    history)
+      local id="${1:-}"
+      local limit=20
+      [ $# -gt 1 ] && limit="$2"
+      run_query "SELECT status, detail, substr(checked_at,1,16) as checked FROM obligation_log WHERE obligation_id LIKE '${id}%' ORDER BY checked_at DESC LIMIT $limit;"
+      ;;
+    report)
+      echo "=== Obligation Health Report ==="
+      echo ""
+      local total; total=$(sqlite3 "$DB" "SELECT COUNT(*) FROM obligations WHERE enabled=1;")
+      local passing; passing=$(sqlite3 "$DB" "SELECT COUNT(*) FROM obligations WHERE enabled=1 AND last_status='pass';")
+      local failing; failing=$(sqlite3 "$DB" "SELECT COUNT(*) FROM obligations WHERE enabled=1 AND last_status='fail';")
+      local warning; warning=$(sqlite3 "$DB" "SELECT COUNT(*) FROM obligations WHERE enabled=1 AND last_status='warn';")
+      local unknown; unknown=$(sqlite3 "$DB" "SELECT COUNT(*) FROM obligations WHERE enabled=1 AND (last_status='unknown' OR last_status IS NULL);")
+      echo "Total: $total | ✅ Pass: $passing | ❌ Fail: $failing | ⚠️ Warn: $warning | ❓ Unknown: $unknown"
+      echo ""
+      if [ "$failing" -gt 0 ]; then
+        echo "--- FAILING ---"
+        run_query "SELECT name, severity, fail_count, last_detail FROM obligations WHERE enabled=1 AND last_status='fail' ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 END;"
+        echo ""
+      fi
+      if [ "$warning" -gt 0 ]; then
+        echo "--- WARNINGS ---"
+        run_query "SELECT name, severity, last_detail FROM obligations WHERE enabled=1 AND last_status='warn';"
+        echo ""
+      fi
+      local stale; stale=$(sqlite3 "$DB" "SELECT COUNT(*) FROM obligations WHERE enabled=1 AND (last_checked IS NULL OR last_checked < datetime('now','-24 hours'));")
+      if [ "$stale" -gt 0 ]; then
+        echo "--- STALE (>24h since check) ---"
+        run_query "SELECT name, last_status, substr(last_checked,1,16) as last_check FROM obligations WHERE enabled=1 AND (last_checked IS NULL OR last_checked < datetime('now','-24 hours'));"
+      fi
+      ;;
+    disable)
+      local id="${1:-}"
+      sqlite3 "$DB" "UPDATE obligations SET enabled=0 WHERE id LIKE '${id}%';"
+      echo "disabled"
+      ;;
+    enable)
+      local id="${1:-}"
+      sqlite3 "$DB" "UPDATE obligations SET enabled=1 WHERE id LIKE '${id}%';"
+      echo "enabled"
+      ;;
+    *) echo "Usage: memdb obligation {add|list|check|history|report|disable|enable}" ;;
+  esac
+}
+
+# ── QUERY (raw) ───────────────────────────────────────
+
+query_cmd() {
+  local sql="${1:-}"
+  [ -z "$sql" ] && { echo "Usage: memdb query \"SQL\""; exit 1; }
+  run_query "$sql"
+}
+
+# ── STATS ─────────────────────────────────────────────
+
+stats_cmd() {
+  echo "=== Skynet Memory DB ==="
+  sqlite3 "$DB" "SELECT 'Tasks: ' || COUNT(*) || ' (active: ' || SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) || ', blocked: ' || SUM(CASE WHEN status='blocked' THEN 1 ELSE 0 END) || ')' FROM tasks;"
+  sqlite3 "$DB" "SELECT 'Sites: ' || COUNT(*) FROM sites;"
+  sqlite3 "$DB" "SELECT 'Devices: ' || COUNT(*) || ' (online: ' || SUM(CASE WHEN status='online' THEN 1 ELSE 0 END) || ', offline: ' || SUM(CASE WHEN status='offline' THEN 1 ELSE 0 END) || ')' FROM devices;"
+  sqlite3 "$DB" "SELECT 'Decisions: ' || COUNT(*) FROM decisions;"
+  sqlite3 "$DB" "SELECT 'Context entries: ' || COUNT(*) FROM context;"
+  sqlite3 "$DB" "SELECT 'Events: ' || COUNT(*) || ' (unack: ' || SUM(CASE WHEN acknowledged=0 THEN 1 ELSE 0 END) || ')' FROM events;"
+  sqlite3 "$DB" "SELECT 'Obligations: ' || COUNT(*) || ' (pass: ' || SUM(CASE WHEN last_status='pass' THEN 1 ELSE 0 END) || ', fail: ' || SUM(CASE WHEN last_status='fail' THEN 1 ELSE 0 END) || ', unknown: ' || SUM(CASE WHEN last_status='unknown' OR last_status IS NULL THEN 1 ELSE 0 END) || ')' FROM obligations WHERE enabled=1;" 2>/dev/null || true
+  sqlite3 "$DB" "SELECT 'Schema v' || value FROM _meta WHERE key='schema_version';"
+}
+
+# ── INIT ──────────────────────────────────────────────
+
+init_cmd() {
+  init_db
+  echo "Database initialized at $DB"
+}
+
+# ── MAIN ──────────────────────────────────────────────
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  task) task_cmd "$@" ;;
+  site) site_cmd "$@" ;;
+  device) device_cmd "$@" ;;
+  decision) decision_cmd "$@" ;;
+  ctx) ctx_cmd "$@" ;;
+  event) event_cmd "$@" ;;
+  obligation) obligation_cmd "$@" ;;
+  query) query_cmd "$@" ;;
+  stats) stats_cmd ;;
+  init) init_cmd ;;
+  help|--help|-h)
+    cat <<'EOF'
+memdb — Skynet Memory Database CLI
+
+Usage: memdb <command> <subcommand> [args] [--json]
+
+Commands:
+  task      {add|list|update|search|show|delete}
+  site      {add|list|show|update}
+  device    {add|list|show|update|search|delete}
+  decision  {add|list|show}
+  ctx       {set|get|list|delete}
+  event     {add|list|ack}
+  query     "raw SQL"
+  stats     Show summary
+  init      Initialize/reset database
+
+Global flags:
+  --json    Output as JSON
+
+Examples:
+  memdb task add "Fix CloudKey" --status=blocked --blocked-by="ZT down" --site=ARC01
+  memdb task list --status=active
+  memdb task update <id> --status=completed
+  memdb device list --site=KRS01 --json
+  memdb ctx set nas_password "unknown" --category=credential
+  memdb query "SELECT * FROM tasks WHERE status='blocked'"
+EOF
+    ;;
+  *) echo "Unknown command: $cmd. Try: memdb help"; exit 1 ;;
+esac
