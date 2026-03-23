@@ -124,7 +124,40 @@ CREATE TABLE IF NOT EXISTS obligation_log (
   checked_at DATETIME,
   FOREIGN KEY (obligation_id) REFERENCES obligations(id)
 );
+
+CREATE TABLE IF NOT EXISTS escalation_state (
+  obligation_id TEXT PRIMARY KEY,
+  flag_level INTEGER DEFAULT 1,
+  last_flagged DATETIME,
+  attempts INTEGER DEFAULT 0,
+  FOREIGN KEY (obligation_id) REFERENCES obligations(id)
+);
+
+CREATE TABLE IF NOT EXISTS incidents (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  severity TEXT DEFAULT 'medium',
+  symptoms TEXT,
+  root_cause TEXT,
+  resolution_steps TEXT,
+  resolution_time_mins INTEGER,
+  resolved_at DATETIME,
+  tags TEXT,
+  created_at DATETIME
+);
+
+CREATE TABLE IF NOT EXISTS feedback (
+  id TEXT PRIMARY KEY,
+  context TEXT NOT NULL,
+  rating TEXT CHECK(rating IN ('positive','negative','neutral')),
+  detail TEXT,
+  created_at DATETIME
+);
 SQL
+
+  # Add columns to decisions if they don't exist (idempotent)
+  sqlite3 "$DB" "ALTER TABLE decisions ADD COLUMN reviewed_at DATETIME;" 2>/dev/null || true
+  sqlite3 "$DB" "ALTER TABLE decisions ADD COLUMN outcome_notes TEXT;" 2>/dev/null || true
 }
 
 # Ensure DB exists
@@ -547,7 +580,172 @@ obligation_cmd() {
       sqlite3 "$DB" "UPDATE obligations SET enabled=1 WHERE id LIKE '${id}%';"
       echo "enabled"
       ;;
-    *) echo "Usage: memdb obligation {add|list|check|history|report|disable|enable}" ;;
+    trend)
+      local id="${1:-}"
+      [ -z "$id" ] && { echo "Usage: memdb obligation trend <id>"; exit 1; }
+      local full_id; full_id=$(sqlite3 "$DB" "SELECT id FROM obligations WHERE id LIKE '${id}%' LIMIT 1;")
+      local name; name=$(sqlite3 "$DB" "SELECT name FROM obligations WHERE id='$full_id';")
+      echo "Obligation: $name"
+      local total_7d; total_7d=$(sqlite3 "$DB" "SELECT COUNT(*) FROM obligation_log WHERE obligation_id='$full_id' AND checked_at > datetime('now','-7 days');")
+      local pass_7d; pass_7d=$(sqlite3 "$DB" "SELECT COUNT(*) FROM obligation_log WHERE obligation_id='$full_id' AND status='pass' AND checked_at > datetime('now','-7 days');")
+      local total_30d; total_30d=$(sqlite3 "$DB" "SELECT COUNT(*) FROM obligation_log WHERE obligation_id='$full_id' AND checked_at > datetime('now','-30 days');")
+      local pass_30d; pass_30d=$(sqlite3 "$DB" "SELECT COUNT(*) FROM obligation_log WHERE obligation_id='$full_id' AND status='pass' AND checked_at > datetime('now','-30 days');")
+      if [ "$total_7d" -gt 0 ]; then
+        echo "Pass rate (7d):  $(( pass_7d * 100 / total_7d ))% ($pass_7d/$total_7d checks)"
+      else
+        echo "Pass rate (7d):  — (no data)"
+      fi
+      if [ "$total_30d" -gt 0 ]; then
+        echo "Pass rate (30d): $(( pass_30d * 100 / total_30d ))% ($pass_30d/$total_30d checks)"
+      else
+        echo "Pass rate (30d): — (no data)"
+      fi
+      # Consecutive fails
+      local consec; consec=$(sqlite3 "$DB" "SELECT COUNT(*) FROM (SELECT status FROM obligation_log WHERE obligation_id='$full_id' ORDER BY checked_at DESC) WHERE status != 'pass';")
+      # More accurate: count from the top until we hit a pass
+      consec=$(sqlite3 "$DB" "
+        WITH ranked AS (SELECT status, ROW_NUMBER() OVER (ORDER BY checked_at DESC) as rn FROM obligation_log WHERE obligation_id='$full_id')
+        SELECT COALESCE(MIN(rn)-1, (SELECT COUNT(*) FROM ranked)) FROM ranked WHERE status='pass';
+      " 2>/dev/null || echo "0")
+      echo "Consecutive fails: $consec"
+      # Trend indicator
+      if [ "$total_7d" -gt 0 ] && [ "$total_30d" -gt 0 ]; then
+        local rate_7d=$(( pass_7d * 100 / total_7d ))
+        local rate_30d=$(( pass_30d * 100 / total_30d ))
+        if [ "$rate_7d" -lt "$rate_30d" ]; then
+          echo "Trend: ↗ getting worse"
+        elif [ "$rate_7d" -gt "$rate_30d" ]; then
+          echo "Trend: ↘ getting better"
+        else
+          echo "Trend: → stable"
+        fi
+      fi
+      ;;
+    dashboard)
+      echo "=== Obligation Dashboard ==="
+      sqlite3 "$DB" "
+        SELECT 
+          CASE o.last_status WHEN 'pass' THEN '✅' WHEN 'fail' THEN '❌' WHEN 'warn' THEN '⚠️' ELSE '❓' END || ' ' || o.name || 
+          ' | 7d: ' || COALESCE(CAST(ROUND(100.0 * SUM(CASE WHEN l.status='pass' AND l.checked_at > datetime('now','-7 days') THEN 1 ELSE 0 END) / NULLIF(SUM(CASE WHEN l.checked_at > datetime('now','-7 days') THEN 1 ELSE 0 END),0)) AS INTEGER) || '%', '—') ||
+          ' | 30d: ' || COALESCE(CAST(ROUND(100.0 * SUM(CASE WHEN l.status='pass' AND l.checked_at > datetime('now','-30 days') THEN 1 ELSE 0 END) / NULLIF(SUM(CASE WHEN l.checked_at > datetime('now','-30 days') THEN 1 ELSE 0 END),0)) AS INTEGER) || '%', '—') ||
+          ' | fails: ' || o.fail_count
+        FROM obligations o
+        LEFT JOIN obligation_log l ON o.id = l.obligation_id
+        WHERE o.enabled=1
+        GROUP BY o.id
+        ORDER BY CASE o.last_status WHEN 'fail' THEN 0 WHEN 'warn' THEN 1 WHEN 'unknown' THEN 2 ELSE 3 END, o.name;
+      "
+      ;;
+    *) echo "Usage: memdb obligation {add|list|check|history|report|disable|enable|trend|dashboard}" ;;
+  esac
+}
+
+# ── INCIDENT ───────────────────────────────────────────
+
+incident_cmd() {
+  local subcmd="${1:-help}"; shift || true
+  case "$subcmd" in
+    add)
+      local title="${1:-}"; shift || true
+      local severity="medium" symptoms="" tags=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --severity=*) severity="${1#*=}" ;;
+          --symptoms=*) symptoms="${1#*=}" ;;
+          --tags=*) tags="${1#*=}" ;;
+        esac; shift
+      done
+      [ -z "$title" ] && { echo "Usage: memdb incident add \"title\" [--severity=...] [--symptoms=...] [--tags=...]"; exit 1; }
+      local id; id=$(uuid)
+      sqlite3 "$DB" "INSERT INTO incidents (id, title, severity, symptoms, tags, created_at) VALUES ('$id','$(echo "$title"|sed "s/'/''/g")','$severity','$(echo "$symptoms"|sed "s/'/''/g")','$tags','$(now)');"
+      echo "$id"
+      ;;
+    list)
+      local where="1=1"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --severity=*) where="$where AND severity='${1#*=}'" ;;
+          --resolved) where="$where AND resolved_at IS NOT NULL" ;;
+          --open) where="$where AND resolved_at IS NULL" ;;
+        esac; shift
+      done
+      run_query "SELECT id, title, severity, CASE WHEN resolved_at IS NULL THEN 'open' ELSE 'resolved' END as status, substr(created_at,1,10) as created FROM incidents WHERE $where ORDER BY created_at DESC;"
+      ;;
+    resolve)
+      local id="${1:-}"; shift || true
+      [ -z "$id" ] && { echo "Usage: memdb incident resolve <id> --root-cause=\"...\" --steps=\"...\" [--time=30]"; exit 1; }
+      local root_cause="" steps="" time_mins=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --root-cause=*) root_cause="${1#*=}" ;;
+          --steps=*) steps="${1#*=}" ;;
+          --time=*) time_mins="${1#*=}" ;;
+        esac; shift
+      done
+      sqlite3 "$DB" "UPDATE incidents SET root_cause='$(echo "$root_cause"|sed "s/'/''/g")', resolution_steps='$(echo "$steps"|sed "s/'/''/g")', resolution_time_mins=${time_mins:-NULL}, resolved_at='$(now)' WHERE id LIKE '${id}%';"
+      echo "resolved"
+      ;;
+    similar)
+      local term="${1:-}"
+      [ -z "$term" ] && { echo "Usage: memdb incident similar \"search terms\""; exit 1; }
+      run_query "SELECT id, title, severity, symptoms, root_cause, resolution_steps, resolution_time_mins as mins FROM incidents WHERE symptoms LIKE '%$term%' OR title LIKE '%$term%' OR tags LIKE '%$term%' OR root_cause LIKE '%$term%' ORDER BY created_at DESC LIMIT 5;"
+      ;;
+    show)
+      local id="${1:-}"
+      run_query "SELECT * FROM incidents WHERE id LIKE '${id}%';"
+      ;;
+    *) echo "Usage: memdb incident {add|list|resolve|similar|show}" ;;
+  esac
+}
+
+# ── FEEDBACK ──────────────────────────────────────────
+
+feedback_cmd() {
+  local subcmd="${1:-help}"; shift || true
+  case "$subcmd" in
+    add)
+      local context="${1:-}"; shift || true
+      local rating="neutral" detail=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --rating=*) rating="${1#*=}" ;;
+          --detail=*) detail="${1#*=}" ;;
+        esac; shift
+      done
+      [ -z "$context" ] && { echo "Usage: memdb feedback add \"context\" --rating=positive|negative|neutral [--detail=...]"; exit 1; }
+      local id; id=$(uuid)
+      sqlite3 "$DB" "INSERT INTO feedback VALUES ('$id','$(echo "$context"|sed "s/'/''/g")','$rating','$(echo "$detail"|sed "s/'/''/g")','$(now)');"
+      echo "$id"
+      ;;
+    list)
+      local where="1=1" limit=20
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --rating=*) where="$where AND rating='${1#*=}'" ;;
+          --limit=*) limit="${1#*=}" ;;
+        esac; shift
+      done
+      run_query "SELECT id, context, rating, detail, substr(created_at,1,10) as date FROM feedback WHERE $where ORDER BY created_at DESC LIMIT $limit;"
+      ;;
+    stats)
+      local total; total=$(sqlite3 "$DB" "SELECT COUNT(*) FROM feedback;")
+      local pos; pos=$(sqlite3 "$DB" "SELECT COUNT(*) FROM feedback WHERE rating='positive';")
+      local neg; neg=$(sqlite3 "$DB" "SELECT COUNT(*) FROM feedback WHERE rating='negative';")
+      local neu; neu=$(sqlite3 "$DB" "SELECT COUNT(*) FROM feedback WHERE rating='neutral';")
+      echo "=== Feedback Stats ==="
+      echo "Total: $total entries"
+      if [ "$total" -gt 0 ]; then
+        echo "  Positive: $pos ($(( pos * 100 / total ))%)"
+        echo "  Negative: $neg ($(( neg * 100 / total ))%)"
+        echo "  Neutral: $neu ($(( neu * 100 / total ))%)"
+      fi
+      if [ "$neg" -gt 0 ]; then
+        echo ""
+        echo "Recent negative feedback:"
+        run_query "SELECT context, detail FROM feedback WHERE rating='negative' ORDER BY created_at DESC LIMIT 5;"
+      fi
+      ;;
+    *) echo "Usage: memdb feedback {add|list|stats}" ;;
   esac
 }
 
@@ -570,6 +768,8 @@ stats_cmd() {
   sqlite3 "$DB" "SELECT 'Context entries: ' || COUNT(*) FROM context;"
   sqlite3 "$DB" "SELECT 'Events: ' || COUNT(*) || ' (unack: ' || SUM(CASE WHEN acknowledged=0 THEN 1 ELSE 0 END) || ')' FROM events;"
   sqlite3 "$DB" "SELECT 'Obligations: ' || COUNT(*) || ' (pass: ' || SUM(CASE WHEN last_status='pass' THEN 1 ELSE 0 END) || ', fail: ' || SUM(CASE WHEN last_status='fail' THEN 1 ELSE 0 END) || ', unknown: ' || SUM(CASE WHEN last_status='unknown' OR last_status IS NULL THEN 1 ELSE 0 END) || ')' FROM obligations WHERE enabled=1;" 2>/dev/null || true
+  sqlite3 "$DB" "SELECT 'Incidents: ' || COUNT(*) || ' (open: ' || SUM(CASE WHEN resolved_at IS NULL THEN 1 ELSE 0 END) || ', resolved: ' || SUM(CASE WHEN resolved_at IS NOT NULL THEN 1 ELSE 0 END) || ')' FROM incidents;" 2>/dev/null || true
+  sqlite3 "$DB" "SELECT 'Feedback: ' || COUNT(*) || ' (positive: ' || SUM(CASE WHEN rating='positive' THEN 1 ELSE 0 END) || ', negative: ' || SUM(CASE WHEN rating='negative' THEN 1 ELSE 0 END) || ')' FROM feedback;" 2>/dev/null || true
   sqlite3 "$DB" "SELECT 'Schema v' || value FROM _meta WHERE key='schema_version';"
 }
 
@@ -591,6 +791,8 @@ case "$cmd" in
   ctx) ctx_cmd "$@" ;;
   event) event_cmd "$@" ;;
   obligation) obligation_cmd "$@" ;;
+  incident) incident_cmd "$@" ;;
+  feedback) feedback_cmd "$@" ;;
   query) query_cmd "$@" ;;
   stats) stats_cmd ;;
   init) init_cmd ;;
@@ -601,15 +803,18 @@ memdb — Skynet Memory Database CLI
 Usage: memdb <command> <subcommand> [args] [--json]
 
 Commands:
-  task      {add|list|update|search|show|delete}
-  site      {add|list|show|update}
-  device    {add|list|show|update|search|delete}
-  decision  {add|list|show}
-  ctx       {set|get|list|delete}
-  event     {add|list|ack}
-  query     "raw SQL"
-  stats     Show summary
-  init      Initialize/reset database
+  task       {add|list|update|search|show|delete}
+  site       {add|list|show|update}
+  device     {add|list|show|update|search|delete}
+  decision   {add|list|show}
+  ctx        {set|get|list|delete}
+  event      {add|list|ack}
+  obligation {add|list|check|history|report|disable|enable|trend|dashboard}
+  incident   {add|list|resolve|similar|show}
+  feedback   {add|list|stats}
+  query      "raw SQL"
+  stats      Show summary
+  init       Initialize/reset database
 
 Global flags:
   --json    Output as JSON

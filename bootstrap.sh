@@ -101,6 +101,7 @@ DIRS=(
   "scripts"
   "agent-tools/scratchpad"
   "agent-tools/scripts"
+  "snapshots"
 )
 
 for dir in "${DIRS[@]}"; do

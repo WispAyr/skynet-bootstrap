@@ -121,6 +121,23 @@ Obligations are always-on responsibilities measured by health, not completion:
 
 See [docs/obligations.md](docs/obligations.md).
 
+## Operational Patterns
+
+The framework includes battle-tested patterns for autonomous AI operations:
+
+| Pattern | Documentation | What It Does |
+|---------|--------------|--------------|
+| **Escalation Decay** | [docs/escalation-decay.md](docs/escalation-decay.md) | Gradual response escalation (inform → suggest → act → adapt) with cooldown |
+| **Obligation Trends** | [docs/obligation-trends.md](docs/obligation-trends.md) | Pass rate tracking, consecutive fails, trend projection |
+| **Decision Replay** | [docs/decision-replay.md](docs/decision-replay.md) | Monthly review of past decisions — "was this the right call?" |
+| **Context Handoff** | [templates/governance/context-handoff.md](templates/governance/context-handoff.md) | Structured protocol for sub-agent spawning with full context |
+| **Canary Checks** | [docs/canary-checks.md](docs/canary-checks.md) | Pre/post health validation for deployments with auto-rollback |
+| **Energy-Aware Scheduling** | [docs/energy-aware-scheduling.md](docs/energy-aware-scheduling.md) | Match notification urgency to human availability |
+| **Rollback Snapshots** | [docs/rollback-snapshots.md](docs/rollback-snapshots.md) | Mandatory pre-change snapshots for production safety |
+| **Skills Self-Test** | [docs/skill-health.md](docs/skill-health.md) | Automated dependency verification for each skill |
+| **Incident Memory** | [docs/incident-memory.md](docs/incident-memory.md) | Searchable incident database with resolution patterns |
+| **Feedback Loop** | [docs/feedback-loop.md](docs/feedback-loop.md) | Track human approval/disapproval to learn preferences |
+
 ## Quick Start
 
 ```bash
@@ -170,7 +187,7 @@ workspace/
 │   ├── subagent-reports/  # Sub-agent findings
 │   └── incidents/         # Post-mortem records
 ├── tools/
-│   └── memdb              # Memory database CLI
+│   └── memdb              # Memory database CLI (tasks, decisions, incidents, feedback, obligations)
 ├── data/
 │   ├── skynet-memory.db   # SQLite memory database
 │   └── sentinel-alerts.json
